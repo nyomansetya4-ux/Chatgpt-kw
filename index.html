@@ -1,0 +1,1170 @@
+
+import React, { useState, useEffect, useRef } from 'react';
+import { 
+  Plus, 
+  MessageSquare, 
+  Trash2, 
+  Send, 
+  Image as ImageIcon, 
+  Mic, 
+  MicOff,
+  Volume2, 
+  VolumeX, 
+  Settings, 
+  PanelLeftClose, 
+  PanelLeft, 
+  Sparkles, 
+  Share2, 
+  Check, 
+  Copy,
+  ArrowRight,
+  Info,
+  RefreshCw,
+  X,
+  Compass,
+  Palette,
+  Code,
+  PenTool
+} from 'lucide-react';
+
+// Konfigurasi API Default
+const apiKey = ""; // Kunci API otomatis ditangani oleh sistem di runtime
+
+export default function App() {
+  // Manajemen State
+  const [chats, setChats] = useState([
+    {
+      id: 'default',
+      title: 'Percakapan Baru',
+      messages: [
+        {
+          id: 'welcome',
+          role: 'assistant',
+          content: 'Halo! Saya adalah asisten AI Anda yang siap membantu menjawab pertanyaan, menganalisis gambar, menulis kode, atau bahkan membuat gambar kreatif. Ada yang bisa saya bantu hari ini?',
+          timestamp: new Date().toISOString()
+        }
+      ]
+    }
+  ]);
+  const [activeChatId, setActiveChatId] = useState('default');
+  const [inputMessage, setInputMessage] = useState('');
+  const [selectedImage, setSelectedImage] = useState(null);
+  const [imagePreviewUrl, setImagePreviewUrl] = useState(null);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [customApiKey, setCustomApiKey] = useState('');
+  const [showSettings, setShowSettings] = useState(false);
+  const [isListening, setIsListening] = useState(false);
+  const [autoSpeak, setAutoSpeak] = useState(false);
+  const [copiedId, setCopiedId] = useState(null);
+  const [audioPlaying, setAudioPlaying] = useState(false);
+  const [currentAudio, setCurrentAudio] = useState(null);
+  const [mode, setMode] = useState('chat'); // 'chat' atau 'generate-image'
+
+  const messagesEndRef = useRef(null);
+  const fileInputRef = useRef(null);
+  const recognitionRef = useRef(null);
+
+  // Ambil API Key yang aktif
+  const getActiveApiKey = () => {
+    return customApiKey.trim() !== '' ? customApiKey : apiKey;
+  };
+
+  // Scroll otomatis ke chat paling bawah ketika ada pesan baru
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [chats, activeChatId, isGenerating]);
+
+  // Inisialisasi Web Speech API untuk Input Suara (STT)
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (SpeechRecognition) {
+        const rec = new SpeechRecognition();
+        rec.continuous = false;
+        rec.lang = 'id-ID'; // Bahasa Indonesia
+        rec.interimResults = false;
+
+        rec.onresult = (event) => {
+          const transcript = event.results[0][0].transcript;
+          setInputMessage(prev => prev + (prev ? ' ' : '') + transcript);
+          setIsListening(false);
+        };
+
+        rec.onerror = (e) => {
+          console.error("Speech recognition error:", e);
+          setIsListening(false);
+        };
+
+        rec.onend = () => {
+          setIsListening(false);
+        };
+
+        recognitionRef.current = rec;
+      }
+    }
+  }, []);
+
+  // Mematikan audio saat ganti chat
+  useEffect(() => {
+    if (currentAudio) {
+      currentAudio.pause();
+      setAudioPlaying(false);
+    }
+  }, [activeChatId]);
+
+  // Handler Kirim Pesan / Request AI
+  const handleSendMessage = async (e) => {
+    if (e) e.preventDefault();
+    if (!inputMessage.trim() && !selectedImage) return;
+
+    const currentChat = chats.find(c => c.id === activeChatId);
+    if (!currentChat) return;
+
+    const userMessageContent = inputMessage;
+    const userImage = selectedImage;
+    const userImagePreview = imagePreviewUrl;
+
+    // Reset Input & Gambar segera agar UI terasa responsif
+    setInputMessage('');
+    setSelectedImage(null);
+    setImagePreviewUrl(null);
+
+    // Tambahkan pesan user ke daftar chat
+    const userMsgId = crypto.randomUUID();
+    const updatedMessages = [
+      ...currentChat.messages,
+      {
+        id: userMsgId,
+        role: 'user',
+        content: userMessageContent,
+        image: userImagePreview,
+        timestamp: new Date().toISOString()
+      }
+    ];
+
+    // Update judul chat jika masih 'Percakapan Baru'
+    let newTitle = currentChat.title;
+    if (currentChat.title === 'Percakapan Baru' && userMessageContent) {
+      newTitle = userMessageContent.length > 25 ? userMessageContent.substring(0, 25) + '...' : userMessageContent;
+    }
+
+    setChats(prev => prev.map(c => c.id === activeChatId ? { ...c, title: newTitle, messages: updatedMessages } : c));
+    setIsGenerating(true);
+
+    try {
+      if (mode === 'generate-image') {
+        // Mode pembuatan gambar menggunakan Imagen
+        await handleImageGeneration(userMessageContent, updatedMessages);
+      } else {
+        // Mode chat standar / pemahaman gambar menggunakan Gemini 2.5 Flash
+        await handleTextOrVisionGeneration(userMessageContent, userImage, updatedMessages);
+      }
+    } catch (error) {
+      console.error(error);
+      // Tampilkan error di chat
+      setChats(prev => prev.map(c => {
+        if (c.id === activeChatId) {
+          return {
+            ...c,
+            messages: [
+              ...updatedMessages,
+              {
+                id: crypto.randomUUID(),
+                role: 'assistant',
+                content: `Error: Gagal memproses permintaan Anda. ${error.message || 'Silakan coba lagi beberapa saat lagi.'}`,
+                timestamp: new Date().toISOString(),
+                isError: true
+              }
+            ]
+          };
+        }
+        return c;
+      }));
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  // 1. Text / Vision Generation (Gemini 2.5 Flash) dengan Exponential Backoff
+  const handleTextOrVisionGeneration = async (prompt, imageBase64, currentMessages) => {
+    const activeKey = getActiveApiKey();
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${activeKey}`;
+    
+    let payload = {};
+
+    if (imageBase64) {
+      // Membersihkan header base64 jika ada (e.g., "data:image/jpeg;base64,")
+      const base64Data = imageBase64.split(',')[1] || imageBase64;
+      payload = {
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: prompt || "Jelaskan gambar ini secara detail." },
+              { inlineData: { mimeType: "image/png", data: base64Data } }
+            ]
+          }
+        ]
+      };
+    } else {
+      // Mengirimkan konteks percakapan sebelumnya untuk memori percakapan
+      const apiContents = currentMessages
+        .filter(m => m.id !== 'welcome' && !m.isError && !m.image) // Lewati welcome default & error untuk kestabilan konteks
+        .map(m => ({
+          role: m.role === 'user' ? 'user' : 'model',
+          parts: [{ text: m.content }]
+        }));
+
+      // Tambahkan pesan saat ini jika belum masuk ke apiContents
+      if (apiContents.length === 0 || apiContents[apiContents.length - 1].parts[0].text !== prompt) {
+        apiContents.push({
+          role: 'user',
+          parts: [{ text: prompt }]
+        });
+      }
+
+      payload = {
+        contents: apiContents,
+        systemInstruction: {
+          parts: [{ text: "Anda adalah asisten AI ramah, cerdas, dan profesional mirip ChatGPT. Berikan jawaban komprehensif, terstruktur, gunakan markdown yang bagus (bold, list, code block), dan selalu jawab dalam Bahasa Indonesia yang natural." }]
+        }
+      };
+    }
+
+    // Exponential Backoff untuk mengatasi rate limits
+    const fetchWithRetry = async (targetUrl, options, maxRetries = 5) => {
+      let delay = 1000;
+      for (let i = 0; i < maxRetries; i++) {
+        try {
+          const response = await fetch(targetUrl, options);
+          if (response.ok) return await response.json();
+          if (response.status === 429) {
+            // Terlalu banyak request, lakukan backoff
+            await new Promise(res => setTimeout(res, delay));
+            delay *= 2;
+            continue;
+          }
+          const errData = await response.json();
+          throw new Error(errData.error?.message || `HTTP error! status: ${response.status}`);
+        } catch (error) {
+          if (i === maxRetries - 1) throw error;
+          await new Promise(res => setTimeout(res, delay));
+          delay *= 2;
+        }
+      }
+    };
+
+    const data = await fetchWithRetry(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+
+    const replyText = data.candidates?.[0]?.content?.parts?.[0]?.text || "Maaf, saya tidak dapat merespons permintaan ini.";
+
+    // Update Chat dengan respon AI
+    setChats(prev => prev.map(c => {
+      if (c.id === activeChatId) {
+        return {
+          ...c,
+          messages: [
+            ...currentMessages,
+            {
+              id: crypto.randomUUID(),
+              role: 'assistant',
+              content: replyText,
+              timestamp: new Date().toISOString()
+            }
+          ]
+        };
+      }
+      return c;
+    }));
+
+    // Putar suara otomatis jika opsi diaktifkan
+    if (autoSpeak) {
+      speakText(replyText);
+    }
+  };
+
+  // 2. Image Generation (Imagen 4.0)
+  const handleImageGeneration = async (prompt, currentMessages) => {
+    const activeKey = getActiveApiKey();
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-generate-001:predict?key=${activeKey}`;
+
+    const payload = {
+      instances: [
+        { prompt: prompt }
+      ],
+      parameters: {
+        sampleCount: 1,
+        aspectRatio: "1:1",
+        outputMimeType: "image/png"
+      }
+    };
+
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+
+    if (!response.ok) {
+      const errData = await response.json();
+      throw new Error(errData.error?.message || 'Gagal membuat gambar.');
+    }
+
+    const result = await response.json();
+    const base64Image = result.predictions?.[0]?.bytesBase64Encoded;
+    if (!base64Image) {
+      throw new Error("Gagal mengambil data gambar dari respon API.");
+    }
+
+    const imageUrl = `data:image/png;base64,${base64Image}`;
+
+    setChats(prev => prev.map(c => {
+      if (c.id === activeChatId) {
+        return {
+          ...c,
+          messages: [
+            ...currentMessages,
+            {
+              id: crypto.randomUUID(),
+              role: 'assistant',
+              content: `Berikut adalah hasil gambar untuk prompt: **"${prompt}"**`,
+              generatedImage: imageUrl,
+              timestamp: new Date().toISOString()
+            }
+          ]
+        };
+      }
+      return c;
+    }));
+
+    // Reset mode kembali ke chat setelah selesai membuat gambar
+    setMode('chat');
+  };
+
+  // 3. Fitur Text-to-Speech (Menggunakan Gemini TTS atau fallback Web Speech API)
+  const speakText = async (text) => {
+    if (audioPlaying && currentAudio) {
+      currentAudio.pause();
+      setAudioPlaying(false);
+      return;
+    }
+
+    // Bersihkan teks dari format markdown agar pelafalan lebih mulus
+    const cleanText = text.replace(/[*#`_\-]/g, '').substring(0, 400); // Batasi panjang teks suara
+
+    const activeKey = getActiveApiKey();
+    
+    try {
+      // Menggunakan model TTS Gemini 2.5 Flash Preview
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${activeKey}`;
+      const payload = {
+        contents: [{ parts: [{ text: cleanText }] }],
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: "Kore" // Suara ramah dan jernih
+              }
+            }
+          }
+        },
+        model: "gemini-2.5-flash-preview-tts"
+      };
+
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      if (!response.ok) throw new Error("Gagal memanggil Gemini TTS");
+
+      const data = await response.json();
+      const pcmBase64 = data.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+
+      if (pcmBase64) {
+        // Konversi PCM ke WAV untuk diputar di browser
+        const playWav = (base64Pcm) => {
+          const binaryString = window.atob(base64Pcm);
+          const len = binaryString.length;
+          const bytes = new Uint8Array(len);
+          for (let i = 0; i < len; i++) {
+            bytes[i] = binaryString.charCodeAt(i);
+          }
+
+          // Parameter PCM 16-bit 24kHz Mono (Default Gemini TTS)
+          const sampleRate = 24000;
+          const numChannels = 1;
+          const bitsPerSample = 16;
+          
+          const buffer = new ArrayBuffer(44 + bytes.length);
+          const view = new DataView(buffer);
+
+          /* RIFF identifier */
+          writeString(view, 0, 'RIFF');
+          /* file length */
+          view.setUint32(4, 36 + bytes.length, true);
+          /* RIFF type */
+          writeString(view, 8, 'WAVE');
+          /* format chunk identifier */
+          writeString(view, 12, 'fmt ');
+          /* format chunk length */
+          view.setUint32(16, 16, true);
+          /* sample format (raw) */
+          view.setUint16(20, 1, true);
+          /* channel count */
+          view.setUint16(22, numChannels, true);
+          /* sample rate */
+          view.setUint32(24, sampleRate, true);
+          /* byte rate (sample rate * block align) */
+          view.setUint32(28, sampleRate * numChannels * (bitsPerSample / 8), true);
+          /* block align (channel count * bytes per sample) */
+          view.setUint16(32, numChannels * (bitsPerSample / 8), true);
+          /* bits per sample */
+          view.setUint16(34, bitsPerSample, true);
+          /* data chunk identifier */
+          writeString(view, 36, 'data');
+          /* data chunk length */
+          view.setUint32(40, bytes.length, true);
+
+          // Salin sampel audio PCM ke file WAV baru
+          for (let i = 0; i < bytes.length; i++) {
+            view.setUint8(44 + i, bytes[i]);
+          }
+
+          const blob = new Blob([buffer], { type: 'audio/wav' });
+          const audioUrl = URL.createObjectURL(blob);
+          const audio = new Audio(audioUrl);
+          
+          setCurrentAudio(audio);
+          audio.play();
+          setAudioPlaying(true);
+
+          audio.onended = () => {
+            setAudioPlaying(false);
+          };
+        };
+
+        const writeString = (view, offset, string) => {
+          for (let i = 0; i < string.length; i++) {
+            view.setUint8(offset + i, string.charCodeAt(i));
+          }
+        };
+
+        playWav(pcmBase64);
+        return;
+      }
+    } catch (err) {
+      console.warn("Mencoba fallback ke Web Speech API karena Gemini TTS gagal:", err);
+    }
+
+    // Fallback: Web Speech API (Gratis & Terpasang di Browser)
+    if (typeof window !== 'undefined' && window.speechSynthesis) {
+      window.speechSynthesis.cancel(); // Matikan suara aktif sebelumnya
+      const utterance = new SpeechSynthesisUtterance(cleanText);
+      utterance.lang = 'id-ID';
+      utterance.onstart = () => setAudioPlaying(true);
+      utterance.onend = () => setAudioPlaying(false);
+      utterance.onerror = () => setAudioPlaying(false);
+      window.speechSynthesis.speak(utterance);
+    }
+  };
+
+  // Handler Input Gambar
+  const handleImageUpload = (e) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        setSelectedImage(reader.result);
+        setImagePreviewUrl(reader.result);
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  // Hapus Gambar Terpilih
+  const removeSelectedImage = () => {
+    setSelectedImage(null);
+    setImagePreviewUrl(null);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  // Buat Chat Baru
+  const handleNewChat = () => {
+    const newId = crypto.randomUUID();
+    const newChat = {
+      id: newId,
+      title: 'Percakapan Baru',
+      messages: [
+        {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          content: 'Halo! Saya asisten AI barumu. Mau diskusikan topik apa kita hari ini?',
+          timestamp: new Date().toISOString()
+        }
+      ]
+    };
+    setChats(prev => [newChat, ...prev]);
+    setActiveChatId(newId);
+    setMode('chat');
+  };
+
+  // Hapus Chat tertentu
+  const handleDeleteChat = (id, e) => {
+    e.stopPropagation();
+    if (chats.length === 1) {
+      // Sisakan satu chat default jika dihapus semua
+      const resetId = crypto.randomUUID();
+      setChats([
+        {
+          id: resetId,
+          title: 'Percakapan Baru',
+          messages: [{ id: 'welcome', role: 'assistant', content: 'Halo! Ada yang bisa saya bantu hari ini?', timestamp: new Date().toISOString() }]
+        }
+      ]);
+      setActiveChatId(resetId);
+      return;
+    }
+
+    const filteredChats = chats.filter(c => c.id !== id);
+    setChats(filteredChats);
+
+    if (activeChatId === id) {
+      setActiveChatId(filteredChats[0].id);
+    }
+  };
+
+  // Handler Salin Teks Chat
+  const handleCopyText = (text, msgId) => {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    document.body.appendChild(textarea);
+    textarea.select();
+    try {
+      document.execCommand('copy');
+      setCopiedId(msgId);
+      setTimeout(() => setCopiedId(null), 2000);
+    } catch (err) {
+      console.error('Gagal menyalin teks', err);
+    }
+    document.body.removeChild(textarea);
+  };
+
+  // Toggle Perekam Suara (Mic)
+  const toggleSpeechRecognition = () => {
+    if (!recognitionRef.current) {
+      alert("Browser Anda tidak mendukung perekaman suara.");
+      return;
+    }
+
+    if (isListening) {
+      recognitionRef.current.stop();
+      setIsListening(false);
+    } else {
+      setIsListening(true);
+      recognitionRef.current.start();
+    }
+  };
+
+  // Komponen Helper untuk merender Markdown secara dinamis dan rapi
+  const renderMarkdown = (text) => {
+    if (!text) return null;
+
+    const parts = text.split(/(```[\s\S]*?```)/g);
+
+    return parts.map((part, index) => {
+      // Jika bagian ini adalah Blok Kode (Code Block)
+      if (part.startsWith('```')) {
+        const match = part.match(/```(\w*)\n([\s\S]*?)```/);
+        const language = match ? match[1] : 'code';
+        const codeContent = match ? match[2].trim() : part.replace(/```/g, '').trim();
+        const blockId = `code-${index}`;
+
+        return (
+          <div key={index} className="my-4 overflow-hidden rounded-xl border border-gray-700 bg-gray-900 shadow-lg text-sm font-mono">
+            <div className="flex items-center justify-between px-4 py-2 bg-gray-800 text-gray-300 text-xs border-b border-gray-700">
+              <span className="uppercase tracking-wider font-semibold text-blue-400">{language || 'code'}</span>
+              <button 
+                onClick={() => handleCopyText(codeContent, blockId)}
+                className="flex items-center gap-1.5 hover:text-white transition-colors duration-200"
+              >
+                {copiedId === blockId ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-green-400" />
+                    <span className="text-green-400">Tersalin!</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>Salin</span>
+                  </>
+                )}
+              </button>
+            </div>
+            <pre className="p-4 overflow-x-auto text-gray-100 leading-relaxed font-mono">
+              <code>{codeContent}</code>
+            </pre>
+          </div>
+        );
+      }
+
+      // Format baris biasa, mendukung bold (**teks**) dan list item
+      const lines = part.split('\n');
+      return (
+        <div key={index} className="space-y-2">
+          {lines.map((line, lineIdx) => {
+            // Deteksi baris yang diawali bullet point (- atau *)
+            const isBullet = line.trim().startsWith('- ') || line.trim().startsWith('* ');
+            let processedLine = line;
+            if (isBullet) {
+              processedLine = line.trim().substring(2);
+            }
+
+            // Memproses format Bold (**teks**)
+            const boldParts = processedLine.split(/(\*\*.*?\*\*)/g);
+            const lineContent = boldParts.map((bPart, bIdx) => {
+              if (bPart.startsWith('**') && bPart.endsWith('**')) {
+                return <strong key={bIdx} className="font-bold text-gray-100 text-shadow-sm">{bPart.slice(2, -2)}</strong>;
+              }
+              return bPart;
+            });
+
+            if (isBullet) {
+              return (
+                <ul key={lineIdx} className="list-disc pl-6 space-y-1 text-gray-300">
+                  <li>{lineContent}</li>
+                </ul>
+              );
+            }
+
+            return <p key={lineIdx} className="text-gray-300 leading-relaxed text-[15px]">{lineContent}</p>;
+          })}
+        </div>
+      );
+    });
+  };
+
+  const activeChat = chats.find(c => c.id === activeChatId) || chats[0];
+
+  return (
+    <div className="flex h-screen bg-[#1e1f20] text-gray-200 overflow-hidden font-sans">
+      
+      {/* 1. SIDEBAR (RIWAYAT PERCAKAPAN) */}
+      <aside 
+        className={`fixed inset-y-0 left-0 z-30 flex flex-col w-72 bg-[#171717] border-r border-[#2f2f2f] transform transition-transform duration-300 ease-in-out md:relative md:translate-x-0 ${
+          sidebarOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        {/* Header Sidebar */}
+        <div className="flex items-center justify-between p-4 border-b border-[#2f2f2f]">
+          <div className="flex items-center gap-2">
+            <div className="p-1.5 bg-gradient-to-tr from-blue-500 to-teal-400 rounded-lg text-white shadow-md">
+              <Sparkles className="h-5 w-5" />
+            </div>
+            <span className="font-bold text-lg tracking-wide bg-gradient-to-r from-white via-gray-100 to-gray-400 bg-clip-text text-transparent">Gemini Chat</span>
+          </div>
+          <button 
+            onClick={() => setSidebarOpen(false)}
+            className="p-1.5 text-gray-400 hover:text-white hover:bg-gray-800 rounded-lg md:hidden transition-colors"
+          >
+            <PanelLeftClose className="h-5 w-5" />
+          </button>
+        </div>
+
+        {/* Tombol Buat Percakapan Baru */}
+        <div className="p-3">
+          <button
+            onClick={handleNewChat}
+            className="flex items-center justify-center gap-2 w-full py-3 px-4 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-medium rounded-xl shadow-lg transition-all duration-200 transform hover:-translate-y-0.5 active:translate-y-0"
+          >
+            <Plus className="h-4 w-4" />
+            <span>Percakapan Baru</span>
+          </button>
+        </div>
+
+        {/* Daftar Chat History */}
+        <div className="flex-1 overflow-y-auto px-2 space-y-1 custom-scrollbar">
+          <div className="px-3 py-1.5 text-xs font-semibold text-gray-500 tracking-wider uppercase">Percakapan Terbaru</div>
+          {chats.map(chat => (
+            <div
+              key={chat.id}
+              onClick={() => {
+                setActiveChatId(chat.id);
+                // Tutup sidebar otomatis di mobile setelah memilih chat
+                if (window.innerWidth < 768) setSidebarOpen(false);
+              }}
+              className={`group flex items-center justify-between px-3 py-3 rounded-xl cursor-pointer transition-all duration-150 ${
+                chat.id === activeChatId 
+                  ? 'bg-[#212121] border border-gray-700 text-white' 
+                  : 'hover:bg-[#212121]/50 text-gray-400 hover:text-gray-200'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 overflow-hidden w-[80%]">
+                <MessageSquare className={`h-4.5 w-4.5 shrink-0 ${chat.id === activeChatId ? 'text-blue-400' : 'text-gray-500'}`} />
+                <span className="truncate text-[14px] font-medium">{chat.title}</span>
+              </div>
+              <button
+                onClick={(e) => handleDeleteChat(chat.id, e)}
+                className="opacity-0 group-hover:opacity-100 p-1 text-gray-500 hover:text-red-400 rounded transition-opacity duration-150"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ))}
+        </div>
+
+        {/* Bottom Menu / Settings */}
+        <div className="p-4 border-t border-[#2f2f2f] bg-[#171717] space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <div className="w-8 h-8 rounded-full bg-indigo-500/20 flex items-center justify-center text-indigo-400 font-bold border border-indigo-500/30">
+                U
+              </div>
+              <div>
+                <p className="text-xs font-semibold text-gray-300">Pengguna Tamu</p>
+                <p className="text-[10px] text-gray-500">Koneksi Aktif</p>
+              </div>
+            </div>
+            <button 
+              onClick={() => setShowSettings(true)}
+              className="p-1.5 text-gray-400 hover:text-white hover:bg-gray-800 rounded-lg transition-colors"
+              title="Pengaturan"
+            >
+              <Settings className="h-5 w-5" />
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* OVERLAY SIDEBAR UNTUK LAYAR HP */}
+      {sidebarOpen && (
+        <div 
+          onClick={() => setSidebarOpen(false)}
+          className="fixed inset-0 bg-black/50 z-20 md:hidden transition-opacity"
+        />
+      )}
+
+      {/* 2. CHAT CONTAINER AREA UTAMA */}
+      <main className="flex-1 flex flex-col h-full bg-[#1e1f20] relative overflow-hidden">
+        
+        {/* Header Chat */}
+        <header className="flex items-center justify-between p-4 border-b border-[#2f2f2f] bg-[#1e1f20]/80 backdrop-blur-md sticky top-0 z-10">
+          <div className="flex items-center gap-3">
+            {!sidebarOpen && (
+              <button 
+                onClick={() => setSidebarOpen(true)}
+                className="p-1.5 text-gray-400 hover:text-white hover:bg-gray-800 rounded-lg transition-colors"
+              >
+                <PanelLeft className="h-5 w-5" />
+              </button>
+            )}
+            <div>
+              <h1 className="font-semibold text-white tracking-wide text-[16px] flex items-center gap-2">
+                <span>{activeChat.title}</span>
+                {isGenerating && <span className="flex h-2 w-2 rounded-full bg-emerald-400 animate-pulse"></span>}
+              </h1>
+              <p className="text-xs text-gray-500 flex items-center gap-1.5">
+                <span>Model Aktif: Gemini 2.5 Flash</span>
+              </p>
+            </div>
+          </div>
+
+          {/* Pengaturan Cepat / Mode Toggle */}
+          <div className="flex items-center gap-1 bg-[#2f2f2f]/60 p-1.5 rounded-xl border border-gray-800">
+            <button
+              onClick={() => setMode('chat')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all duration-150 flex items-center gap-1 ${
+                mode === 'chat' ? 'bg-indigo-600 text-white shadow-md' : 'text-gray-400 hover:text-white'
+              }`}
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Percakapan AI</span>
+            </button>
+            <button
+              onClick={() => setMode('generate-image')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all duration-150 flex items-center gap-1 ${
+                mode === 'generate-image' ? 'bg-pink-600 text-white shadow-md' : 'text-gray-400 hover:text-white'
+              }`}
+            >
+              <Palette className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Buat Gambar</span>
+            </button>
+          </div>
+        </header>
+
+        {/* Konten Utama: Daftar Pesan */}
+        <div className="flex-1 overflow-y-auto px-4 py-6 md:px-12 space-y-6 custom-scrollbar">
+          {activeChat.messages.length === 1 && activeChat.messages[0].id === 'welcome' && (
+            // Bagian Dashboard / Layar Selamat Datang yang Menawan
+            <div className="max-w-2xl mx-auto py-12 text-center space-y-8">
+              <div className="inline-flex p-4 bg-gradient-to-tr from-blue-600 to-indigo-600 rounded-2xl text-white shadow-xl animate-bounce">
+                <Sparkles className="h-8 w-8" />
+              </div>
+              <div className="space-y-2">
+                <h2 className="text-3xl font-extrabold text-white tracking-tight">Selamat Datang di Gemini Chat</h2>
+                <p className="text-gray-400">Asisten AI tercanggih yang ditenagai oleh Google Gemini. Apa rencana besar Anda hari ini?</p>
+              </div>
+
+              {/* Grid Saran Topik */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-8 text-left">
+                <div 
+                  onClick={() => setInputMessage("Rekomendasikan 5 tempat wisata alam paling menakjubkan di Bali.")}
+                  className="p-4 bg-[#2b2d31]/40 hover:bg-[#2b2d31]/80 border border-gray-800 hover:border-blue-500/50 rounded-xl cursor-pointer transition-all duration-200 group"
+                >
+                  <div className="flex items-center gap-2.5 text-blue-400 mb-1">
+                    <Compass className="h-4.5 w-4.5" />
+                    <h4 className="font-semibold text-[14px] text-gray-200">Ide & Rekomendasi</h4>
+                  </div>
+                  <p className="text-xs text-gray-400 group-hover:text-gray-300">"Rekomendasikan 5 tempat wisata alam paling menakjubkan di Bali."</p>
+                </div>
+
+                <div 
+                  onClick={() => {
+                    setMode('generate-image');
+                    setInputMessage("Gambar pemandangan kucing astronot sedang santai di atas bulan memakai kacamata hitam, gaya ilustrasi 3D.");
+                  }}
+                  className="p-4 bg-[#2b2d31]/40 hover:bg-[#2b2d31]/80 border border-gray-800 hover:border-pink-500/50 rounded-xl cursor-pointer transition-all duration-200 group"
+                >
+                  <div className="flex items-center gap-2.5 text-pink-400 mb-1">
+                    <Palette className="h-4.5 w-4.5" />
+                    <h4 className="font-semibold text-[14px] text-gray-200">Kreasi Gambar Kreatif</h4>
+                  </div>
+                  <p className="text-xs text-gray-400 group-hover:text-gray-300">"Gambar pemandangan kucing astronot sedang santai di atas bulan..."</p>
+                </div>
+
+                <div 
+                  onClick={() => setInputMessage("Buatkan fungsi JavaScript sederhana untuk memeriksa apakah sebuah kata adalah palindrom atau bukan.")}
+                  className="p-4 bg-[#2b2d31]/40 hover:bg-[#2b2d31]/80 border border-gray-800 hover:border-green-500/50 rounded-xl cursor-pointer transition-all duration-200 group"
+                >
+                  <div className="flex items-center gap-2.5 text-green-400 mb-1">
+                    <Code className="h-4.5 w-4.5" />
+                    <h4 className="font-semibold text-[14px] text-gray-200">Menulis Kode & Pemrograman</h4>
+                  </div>
+                  <p className="text-xs text-gray-400 group-hover:text-gray-300">"Buat fungsi JavaScript sederhana untuk cek palindrom..."</p>
+                </div>
+
+                <div 
+                  onClick={() => setInputMessage("Bantu saya menulis kerangka pidato kelulusan sekolah yang mengharukan dan bersemangat.")}
+                  className="p-4 bg-[#2b2d31]/40 hover:bg-[#2b2d31]/80 border border-gray-800 hover:border-yellow-500/50 rounded-xl cursor-pointer transition-all duration-200 group"
+                >
+                  <div className="flex items-center gap-2.5 text-yellow-400 mb-1">
+                    <PenTool className="h-4.5 w-4.5" />
+                    <h4 className="font-semibold text-[14px] text-gray-200">Tulis Ide Kreatif</h4>
+                  </div>
+                  <p className="text-xs text-gray-400 group-hover:text-gray-300">"Bantu saya menulis kerangka pidato kelulusan sekolah..."</p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeChat.messages.map((message) => {
+            const isUser = message.role === 'user';
+            const showBotAvatar = !isUser;
+
+            return (
+              <div 
+                key={message.id} 
+                className={`flex gap-4 max-w-4xl mx-auto transition-all ${
+                  isUser ? 'justify-end' : 'justify-start'
+                }`}
+              >
+                {/* Avatar Bot */}
+                {showBotAvatar && (
+                  <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center text-white shrink-0 shadow-md">
+                    <Sparkles className="h-4 w-4" />
+                  </div>
+                )}
+
+                {/* Bubble Pesan */}
+                <div className={`flex flex-col space-y-1.5 max-w-[85%] ${isUser ? 'items-end' : 'items-start'}`}>
+                  {/* Container Utama Bubble */}
+                  <div className={`p-4 rounded-2xl shadow-sm ${
+                    isUser 
+                      ? 'bg-blue-600 text-white rounded-tr-none' 
+                      : 'bg-[#2f2f2f] text-gray-200 rounded-tl-none border border-gray-800'
+                  }`}>
+                    {/* Render Gambar yang Diunggah oleh User */}
+                    {message.image && (
+                      <div className="mb-3 max-w-xs overflow-hidden rounded-lg shadow-inner">
+                        <img src={message.image} alt="User upload" className="object-cover w-full h-auto max-h-52" />
+                      </div>
+                    )}
+
+                    {/* Konten Teks Utama */}
+                    <div className="prose prose-invert max-w-none break-words">
+                      {isUser ? (
+                        <p className="text-white text-[15px] leading-relaxed whitespace-pre-wrap">{message.content}</p>
+                      ) : (
+                        renderMarkdown(message.content)
+                      )}
+                    </div>
+
+                    {/* Hasil Gambar Buatan AI (Jika dalam Mode Gambar) */}
+                    {message.generatedImage && (
+                      <div className="mt-4 rounded-xl overflow-hidden border border-gray-700 shadow-2xl relative group max-w-lg">
+                        <img 
+                          src={message.generatedImage} 
+                          alt="AI Generated" 
+                          className="w-full h-auto object-cover max-h-[450px]"
+                        />
+                        <div className="absolute top-2 right-2 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
+                          <a 
+                            href={message.generatedImage} 
+                            download="gemini-art.png"
+                            className="p-2 bg-black/70 hover:bg-black/90 text-white rounded-lg transition-colors text-xs flex items-center gap-1 font-semibold"
+                          >
+                            <ImageIcon className="h-3.5 w-3.5" /> Download
+                          </a>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Panel Opsi Pesan (Copy & Speak) */}
+                  {!isUser && message.id !== 'welcome' && (
+                    <div className="flex items-center gap-3 px-2 text-[11px] text-gray-500">
+                      <span>{new Date(message.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                      <span className="text-gray-700">•</span>
+                      
+                      {/* Tombol Salin */}
+                      <button 
+                        onClick={() => handleCopyText(message.content, message.id)}
+                        className="flex items-center gap-1 hover:text-white transition-colors"
+                      >
+                        {copiedId === message.id ? (
+                          <>
+                            <Check className="h-3 w-3 text-green-400" />
+                            <span className="text-green-400">Tersalin</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" />
+                            <span>Salin</span>
+                          </>
+                        )}
+                      </button>
+
+                      {/* Tombol Bacakan Teks (TTS) */}
+                      <button 
+                        onClick={() => speakText(message.content)}
+                        className="flex items-center gap-1 hover:text-white transition-colors"
+                        title="Bacakan dengan suara AI"
+                      >
+                        {audioPlaying ? (
+                          <>
+                            <VolumeX className="h-3 w-3 text-red-400 animate-pulse" />
+                            <span className="text-red-400">Stop Suara</span>
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 className="h-3 w-3 text-indigo-400" />
+                            <span>Bacakan</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+
+                  {isUser && (
+                    <span className="px-2 text-[11px] text-gray-500">
+                      {new Date(message.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+
+          {/* Animasi Loading Saat Menunggu Respon AI */}
+          {isGenerating && (
+            <div className="flex gap-4 max-w-4xl mx-auto justify-start">
+              <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center text-white shrink-0 animate-spin">
+                <RefreshCw className="h-4 w-4" />
+              </div>
+              <div className="flex flex-col space-y-1 max-w-[85%]">
+                <div className="p-4 rounded-2xl bg-[#2f2f2f] text-gray-200 rounded-tl-none border border-gray-800">
+                  <div className="flex items-center gap-1.5">
+                    <span className="h-2.5 w-2.5 bg-blue-500 rounded-full animate-bounce" style={{ animationDelay: '0ms' }} />
+                    <span className="h-2.5 w-2.5 bg-indigo-500 rounded-full animate-bounce" style={{ animationDelay: '150ms' }} />
+                    <span className="h-2.5 w-2.5 bg-teal-500 rounded-full animate-bounce" style={{ animationDelay: '300ms' }} />
+                  </div>
+                  <p className="text-xs text-gray-400 mt-2 font-medium">Sedang memikirkan respons terbaik...</p>
+                </div>
+              </div>
+            </div>
+          )}
+          <div ref={messagesEndRef} />
+        </div>
+
+        {/* 3. INPUT BAR (PENGIRIM PESAN) */}
+        <div className="p-4 md:px-12 bg-gradient-to-t from-[#1e1f20] via-[#1e1f20] to-transparent sticky bottom-0 border-t border-gray-800/20">
+          <div className="max-w-4xl mx-auto">
+            <form onSubmit={handleSendMessage} className="relative bg-[#2f2f2f] rounded-2xl border border-gray-700/80 focus-within:border-indigo-500/80 transition-all shadow-xl p-2.5">
+              
+              {/* Tampilan Pratinjau Gambar yang Akan Diunggah */}
+              {imagePreviewUrl && (
+                <div className="absolute -top-24 left-4 bg-[#212121] p-1.5 rounded-xl border border-gray-700 shadow-2xl flex items-center gap-2 z-10 animate-fade-in">
+                  <img src={imagePreviewUrl} alt="Preview" className="h-16 w-16 object-cover rounded-lg" />
+                  <button 
+                    type="button" 
+                    onClick={removeSelectedImage}
+                    className="p-1 bg-red-600 hover:bg-red-500 text-white rounded-full transition-colors"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+
+              <div className="flex flex-col gap-2">
+                {/* Textarea Utama */}
+                <textarea
+                  value={inputMessage}
+                  onChange={(e) => setInputMessage(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      handleSendMessage();
+                    }
+                  }}
+                  placeholder={
+                    mode === 'generate-image' 
+                      ? "Ketik deskripsi gambar kreatif yang ingin Anda buat..." 
+                      : "Ketik pesan Anda ke asisten AI..."
+                  }
+                  className="w-full bg-transparent border-0 outline-none text-gray-200 placeholder-gray-400 text-[15px] resize-none px-3 py-1 max-h-36 min-h-[40px] focus:ring-0 leading-relaxed"
+                  rows={1}
+                />
+
+                {/* Bar Tombol Aksi Tambahan */}
+                <div className="flex items-center justify-between border-t border-gray-800 pt-2 px-1 text-gray-400">
+                  <div className="flex items-center gap-1.5">
+                    {/* Input file disembunyikan */}
+                    <input 
+                      type="file" 
+                      ref={fileInputRef} 
+                      onChange={handleImageUpload} 
+                      accept="image/*" 
+                      className="hidden" 
+                    />
+                    
+                    {/* Tombol Unggah Gambar */}
+                    {mode !== 'generate-image' && (
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="p-2 hover:text-white hover:bg-gray-800 rounded-xl transition-all"
+                        title="Unggah gambar (Multimodal)"
+                      >
+                        <ImageIcon className="h-5 w-5" />
+                      </button>
+                    )}
+
+                    {/* Tombol Perekam Suara (Mic) */}
+                    <button
+                      type="button"
+                      onClick={toggleSpeechRecognition}
+                      className={`p-2 rounded-xl transition-all flex items-center justify-center ${
+                        isListening ? 'text-red-400 bg-red-500/10 animate-pulse' : 'hover:text-white hover:bg-gray-800'
+                      }`}
+                      title={isListening ? "Mendengarkan... klik untuk stop" : "Ketik lewat suara (STT)"}
+                    >
+                      {isListening ? <MicOff className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
+                    </button>
+                    
+                    {/* Label Mode saat ini */}
+                    <span className="text-[11px] font-semibold tracking-wider uppercase px-2 py-0.5 bg-gray-800 rounded text-gray-400 border border-gray-700">
+                      {mode === 'generate-image' ? 'Mode Gambar' : 'Mode Chat'}
+                    </span>
+                  </div>
+
+                  {/* Tombol Kirim */}
+                  <button
+                    type="submit"
+                    disabled={isGenerating || (!inputMessage.trim() && !selectedImage)}
+                    className="p-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-30 text-white rounded-xl shadow-lg hover:shadow-indigo-500/20 transition-all"
+                  >
+                    <Send className="h-4.5 w-4.5" />
+                  </button>
+                </div>
+              </div>
+            </form>
+            <p className="text-[11px] text-gray-500 text-center mt-2.5 flex items-center justify-center gap-1">
+              <Info className="h-3 w-3" />
+              <span>Gemini dapat membuat kesalahan. Pertimbangkan untuk memeriksa informasi penting.</span>
+            </p>
+          </div>
+        </div>
+
+      </main>
+
+      {/* 4. MODAL PENGATURAN / SETTINGS */}
+      {showSettings && (
+        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+          <div className="bg-[#171717] border border-gray-800 rounded-2xl max-w-md w-full p-6 shadow-2xl relative animate-scale-in">
+            <button 
+              onClick={() => setShowSettings(false)}
+              className="absolute top-4 right-4 text-gray-400 hover:text-white p-1 hover:bg-gray-800 rounded-lg transition-colors"
+            >
+              <X className="h-5 w-5" />
+            </button>
+            
+            <div className="flex items-center gap-2 mb-4">
+              <Settings className="h-5 w-5 text-indigo-400" />
+              <h3 className="font-bold text-lg text-white">Pengaturan Aplikasi</h3>
+            </div>
+
+            <div className="space-y-4">
+              {/* API Key Kustom */}
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-gray-400 uppercase tracking-wider">Kunci API Kustom (Opsional)</label>
+                <input
+                  type="password"
+                  value={customApiKey}
+                  onChange={(e) => setCustomApiKey(e.target.value)}
+                  placeholder="Masukkan Kunci API Gemini Anda..."
+                  className="w-full bg-[#2f2f2f] border border-gray-700 rounded-xl px-3 py-2 text-sm text-gray-200 focus:outline-none focus:border-indigo-500 transition-colors placeholder-gray-500"
+                />
+                <p className="text-[10px] text-gray-500">Kosongkan untuk menggunakan API Key bawaan sistem secara otomatis.</p>
+              </div>
+
+              {/* Toggle Suara Otomatis */}
+              <div className="flex items-center justify-between py-2 border-t border-gray-800">
+                <div>
+                  <h4 className="text-sm font-semibold text-gray-200">Putar Suara Otomatis</h4>
+                  <p className="text-xs text-gray-500">Suara AI otomatis dibacakan setelah teks keluar</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAutoSpeak(!autoSpeak)}
+                  className={`w-11 h-6 rounded-full transition-colors relative focus:outline-none ${
+                    autoSpeak ? 'bg-indigo-600' : 'bg-gray-700'
+                  }`}
+                >
+                  <span className={`absolute top-1 left-1 bg-white w-4 h-4 rounded-full transition-transform ${
+                    autoSpeak ? 'translate-x-5' : 'translate-x-0'
+                  }`} />
+                </button>
+              </div>
+
+              {/* Cara Menutup Modal */}
+              <button
+                onClick={() => setShowSettings(false)}
+                className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-sm font-semibold transition-colors mt-4"
+              >
+                Simpan & Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+    </div>
+  );
+}
